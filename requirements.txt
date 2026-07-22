@@ -1,0 +1,4 @@
+deltalake
+pandas
+streamlit
+plotly

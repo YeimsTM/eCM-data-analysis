@@ -1,20 +1,19 @@
 """
 Split eCircuitMania dashboard — reads directly from Delta Lake tables.
 
-The page layout adapts to which filter is "in charge":
-  Player > Map > Competition > Lineup > (none)
-See the VIEW sections near the bottom for what each mode shows.
-
-Each view also has an in-page "Refine this view" container with local
-filters for the other dimensions -- these narrow that view's own base
-dataframe (e.g. a player's full history) without touching the sidebar,
-and every metric/chart/table in the view is built from the result.
+Navigation is button-based (Global / Competition / Map / Lineup / Player)
+instead of a sidebar. Picking a non-Global view shows a dropdown to choose
+the specific entity, plus a "Refine this view" container with local
+filters for the other dimensions. Every metric/chart/table in the view is
+built from the resulting filtered dataframe.
 
 Run with:  streamlit run app.py
 """
 
 from __future__ import annotations
 
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -23,6 +22,8 @@ from deltalake import DeltaTable
 DELTA_DIR = "data/bronze"
 
 st.set_page_config(page_title="Split eCircuitMania Dashboard", layout="wide")
+st.logo("images/Split_Purple_White.png")
+
 
 @st.cache_data
 def load_table(name: str) -> pd.DataFrame:
@@ -36,54 +37,28 @@ stats = load_table("stats")
 st.title("🏁 Split eCircuitMania Dashboard")
 
 # ---------------------------------------------------------------------------
-# Sidebar filters (cascading: each narrows based on what's selected above it)
-# Order: Player -> Competition -> Lineup -> Map
+# Navigation: buttons instead of a sidebar. Clicking one sets the active
+# view; Streamlit reruns the script on every click, so the state is already
+# updated by the time the VIEW sections below read it.
 # ---------------------------------------------------------------------------
-st.sidebar.header("Filters")
+NAV_ITEMS = [
+    ("global", "🌐 Global"),
+    ("competition", "🏆 Competition"),
+    ("map", "🗺️ Map"),
+    ("lineup", "👥 Lineup"),
+    ("player", "🧑 Player"),
+]
 
-player_options = ["All"] + sorted(stats["Player"].unique().tolist())
-selected_player = st.sidebar.selectbox("Player", player_options)
+if "view" not in st.session_state:
+    st.session_state.view = "global"
 
-filtered_stats = stats if selected_player == "All" else stats[stats["Player"] == selected_player]
+nav_cols = st.columns(len(NAV_ITEMS))
+for col, (key, label) in zip(nav_cols, NAV_ITEMS):
+    is_active = st.session_state.view == key
+    if col.button(label, width="stretch", type="primary" if is_active else "secondary"):
+        st.session_state.view = key
 
-comp_options = ["All"] + sorted(filtered_stats["Competition"].unique().tolist())
-selected_comp = st.sidebar.selectbox("Competition", comp_options)
-if selected_comp != "All":
-    filtered_stats = filtered_stats[filtered_stats["Competition"] == selected_comp]
-
-lineup_options = ["All"] + sorted(filtered_stats["Lineup"].unique().tolist())
-selected_lineup = st.sidebar.selectbox("Lineup", lineup_options)
-if selected_lineup != "All":
-    filtered_stats = filtered_stats[filtered_stats["Lineup"] == selected_lineup]
-
-map_options = ["All"] + sorted(filtered_stats["Map"].unique().tolist())
-selected_map = st.sidebar.selectbox("Map", map_options)
-if selected_map != "All":
-    filtered_stats = filtered_stats[filtered_stats["Map"] == selected_map]
-
-# Independent, single-dimension base dataframes -- computed directly from the
-# full `stats` table (not the cascade above), regardless of sidebar widget
-# order. These describe "this whole competition" / "this whole player" / etc,
-# and are what each view's local filter container narrows down further.
-comp_stats = stats if selected_comp == "All" else stats[stats["Competition"] == selected_comp]
-player_stats = stats[stats["Player"] == selected_player] if selected_player != "All" else None
-map_stats = stats[stats["Map"] == selected_map] if selected_map != "All" else None
-lineup_stats = stats[stats["Lineup"] == selected_lineup] if selected_lineup != "All" else None
-
-# ---------------------------------------------------------------------------
-# View mode: which filter combination drives the page layout.
-# Priority: Player > Map > Competition > Lineup > none
-# ---------------------------------------------------------------------------
-if selected_player != "All":
-    view = "player"
-elif selected_map != "All":
-    view = "map"
-elif selected_comp != "All":
-    view = "competition"
-elif selected_lineup != "All":
-    view = "lineup"
-else:
-    view = "none"
+view = st.session_state.view
 
 ALL_DIMS = ["Map", "Lineup", "Player", "Competition"]
 
@@ -95,10 +70,15 @@ def render_local_filters(
     base_df: pd.DataFrame,
     dims: list[str],
     key_prefix: str,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, list[dict]]:
+    """In-page filter row for the given dimensions, with an Include/Exclude
+    toggle per dimension. Returns the filtered dataframe plus the list of
+    filters actually applied, so callers can replay the same conditions
+    against a different base dataframe (e.g. for a comparison group)."""
     st.markdown("**Refine this view**")
 
     view_df = base_df.copy()
+    applied_filters: list[dict] = []
 
     for dim in dims:
         c1, c2 = st.columns([3, 1])
@@ -116,7 +96,6 @@ def render_local_filters(
             "Mode",
             ["Include", "Exclude"],
             label_visibility="collapsed",
-            horizontal=False,
             key=f"{key_prefix}_{dim}_mode",
         )
 
@@ -125,8 +104,19 @@ def render_local_filters(
                 view_df = view_df[view_df[dim].isin(selected)]
             else:
                 view_df = view_df[~view_df[dim].isin(selected)]
+            applied_filters.append({"dim": dim, "mode": mode, "values": selected})
 
-    return view_df
+    return view_df, applied_filters
+
+
+def apply_filters(df: pd.DataFrame, filters: list[dict]) -> pd.DataFrame:
+    """Replays the filters returned by render_local_filters against any df."""
+    for f in filters:
+        if f["mode"] == "Include":
+            df = df[df[f["dim"]].isin(f["values"])]
+        else:
+            df = df[~df[f["dim"]].isin(f["values"])]
+    return df
 
 
 def grouped_averages(df: pd.DataFrame, group_col: str, sort_col: str = "PAC") -> pd.DataFrame:
@@ -174,6 +164,24 @@ def render_total_averages(df: pd.DataFrame) -> None:
     tot1.metric("Average consistency", f"{df['CON'].mean():.1f}")
     tot2.metric("Average pace", f"{df['PAC'].mean():.1f}")
     tot3.metric("Average finish percentile", f"{df['AFP'].mean():.1f}")
+
+
+def render_total_averages_with_delta(df: pd.DataFrame, comparison_df: pd.DataFrame) -> None:
+    """Same three metric cards, but each shows a delta = % difference between
+    this player's average and the average of all other players under the
+    same local (Competition/Map/Lineup) refine filters."""
+    st.subheader("Averages (CON / PAC / AFP)")
+    st.markdown("**Total (current filter)** — delta vs. all other players under the same refine filters")
+    cols = st.columns(3)
+    specs = [("CON", "Average consistency"), ("PAC", "Average pace"), ("AFP", "Average finish percentile")]
+    for col, (metric, label) in zip(cols, specs):
+        current_avg = df[metric].mean()
+        other_avg = comparison_df[metric].mean() if not comparison_df.empty else None
+        delta_str = None
+        if other_avg is not None and pd.notna(other_avg) and other_avg != 0:
+            pct = (current_avg - other_avg) / other_avg * 100
+            delta_str = f"{pct:+.1f}%"
+        col.metric(label, f"{current_avg:.1f}", delta=delta_str)
 
 
 def render_afp_leaderboard(df: pd.DataFrame, red_line: bool = False) -> None:
@@ -246,10 +254,46 @@ def render_raw_table(df: pd.DataFrame, sort_col: str | None = "PAC", hide_index:
     st.dataframe(df, width="stretch", hide_index=hide_index)
 
 
+def render_competition_timeline(competitions_df: pd.DataFrame) -> None:
+    """Matplotlib pyplot timeline: Start date on the x-axis, competition
+    names as alternating above/below labels connected by a leader line."""
+    st.subheader("Competition timeline")
+
+    timeline_df = competitions_df.sort_values("Start date").reset_index(drop=True)
+    dates = timeline_df["Start date"]
+    names = timeline_df["Competition"]
+
+    fig, ax = plt.subplots(figsize=(10, 3))
+    ax.hlines(0, dates.min(), dates.max(), color="lightgray", linewidth=1, zorder=1)
+    ax.scatter(dates, [0] * len(dates), color="tab:blue", zorder=3, s=40)
+
+    for i, (date, name) in enumerate(zip(dates, names)):
+        level = 1 if i % 2 == 0 else -1
+        ax.annotate(
+            name,
+            xy=(date, 0),
+            xytext=(date, 0.4 * level),
+            textcoords="data",
+            ha="center",
+            va="bottom" if level > 0 else "top",
+            fontsize=8,
+            arrowprops=dict(arrowstyle="-", color="gray", lw=0.8),
+        )
+
+    ax.set_ylim(-1, 1)
+    ax.get_yaxis().set_visible(False)
+    for spine in ("left", "top", "right"):
+        ax.spines[spine].set_visible(False)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    fig.autofmt_xdate()
+
+    st.pyplot(fig)
+
+
 # ---------------------------------------------------------------------------
-# VIEW: no filters — global overview
+# VIEW: Global — overview across everything
 # ---------------------------------------------------------------------------
-if view == "none":
+if view == "global":
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Competitions tracked", competitions.shape[0])
     col2.metric("Total unique players", lineups["Player"].nunique())
@@ -259,7 +303,9 @@ if view == "none":
     st.subheader("Competitions")
     st.dataframe(competitions, width="stretch")
 
-    render_best_performance(filtered_stats)
+    render_competition_timeline(competitions)
+
+    render_best_performance(stats)
 
     st.subheader("CON / PAC / AFP over time")
     comp_dates = competitions[["Competition", "Start date"]]
@@ -286,19 +332,23 @@ if view == "none":
     )
     st.plotly_chart(fig_trend, width="stretch")
 
-    render_total_averages(filtered_stats)
-    render_dimension_tabs(filtered_stats, ALL_DIMS)
-    render_afp_leaderboard(filtered_stats, red_line=True)
-    render_raw_table(filtered_stats, sort_col="PAC", hide_index=False)
+    render_total_averages(stats)
+    render_dimension_tabs(stats, ALL_DIMS)
+    render_afp_leaderboard(stats, red_line=True)
+    render_raw_table(stats, sort_col="PAC", hide_index=False)
 
 # ---------------------------------------------------------------------------
-# VIEW: competition filter
+# VIEW: Competition
 # ---------------------------------------------------------------------------
 elif view == "competition":
+    comp_list = sorted(stats["Competition"].unique().tolist())
+    selected_comp = st.selectbox("Select competition", comp_list, key="select_competition")
     st.badge(selected_comp, color="blue")
 
+    comp_stats = stats[stats["Competition"] == selected_comp]
+
     with st.container(border=True):
-        view_df = render_local_filters(comp_stats, ["Lineup", "Map", "Player"], key_prefix="comp")
+        view_df, _ = render_local_filters(comp_stats, ["Lineup", "Map", "Player"], key_prefix="comp")
 
     if view_df.empty:
         st.warning("No data matches this combination of filters.")
@@ -317,13 +367,19 @@ elif view == "competition":
         render_raw_table(view_df, sort_col="PAC", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# VIEW: player filter
+# VIEW: Player
 # ---------------------------------------------------------------------------
 elif view == "player":
+    player_list = sorted(stats["Player"].unique().tolist())
+    selected_player = st.selectbox("Select player", player_list, key="select_player")
     st.badge(selected_player, color="violet")
 
+    player_stats = stats[stats["Player"] == selected_player]
+
     with st.container(border=True):
-        view_df = render_local_filters(player_stats, ["Competition", "Map", "Lineup"], key_prefix="player")
+        view_df, local_filters = render_local_filters(
+            player_stats, ["Competition", "Map", "Lineup"], key_prefix="player"
+        )
 
     if view_df.empty:
         st.warning("No data matches this combination of filters.")
@@ -339,7 +395,12 @@ elif view == "player":
 
         render_best_performance(view_df, title="Best individual performances")
 
-        render_total_averages(view_df)
+        # Comparison group: all OTHER players, under the same local Competition/
+        # Map/Lineup refine filters (replayed against the full stats table).
+        comparison_df = apply_filters(stats, local_filters)
+        comparison_df = comparison_df[comparison_df["Player"] != selected_player]
+        render_total_averages_with_delta(view_df, comparison_df)
+
         render_dimension_tabs(
             view_df, [d for d in ALL_DIMS if d != "Player"], sort_col="PAC", hide_index=True
         )
@@ -391,17 +452,17 @@ elif view == "player":
                 )
                 comparisons.append({"Group": group_label, "Metric": metric, "Pct": pct_excl})
 
-        comparison_df = pd.DataFrame(comparisons).dropna(subset=["Pct"])
-        if comparison_df.empty:
+        comparison_pct_df = pd.DataFrame(comparisons).dropna(subset=["Pct"])
+        if comparison_pct_df.empty:
             st.info("No lineup peers to compare against for the current filters.")
         else:
-            comparison_df["Direction"] = comparison_df["Pct"].apply(
+            comparison_pct_df["Direction"] = comparison_pct_df["Pct"].apply(
                 lambda v: "Above" if v >= 0 else "Below"
             )
             metric_tabs = st.tabs(["CON", "PAC", "AFP"])
             for tab, metric in zip(metric_tabs, ["CON", "PAC", "AFP"]):
                 with tab:
-                    sub = comparison_df[comparison_df["Metric"] == metric]
+                    sub = comparison_pct_df[comparison_pct_df["Metric"] == metric]
                     fig_cmp = px.bar(
                         sub,
                         x="Group",
@@ -417,20 +478,24 @@ elif view == "player":
         render_raw_table(view_df, sort_col="PAC", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# VIEW: map filter only
+# VIEW: Map
 # ---------------------------------------------------------------------------
 elif view == "map":
+    map_list = sorted(stats["Map"].unique().tolist())
+    selected_map = st.selectbox("Select map", map_list, key="select_map")
     st.badge(selected_map, color="green")
 
+    map_stats = stats[stats["Map"] == selected_map]
+
     with st.container(border=True):
-        view_df = render_local_filters(map_stats, ["Lineup", "Player"], key_prefix="map")
+        view_df, _ = render_local_filters(map_stats, ["Lineup", "Player"], key_prefix="map")
 
     if view_df.empty:
         st.warning("No data matches this combination of filters.")
     else:
         render_total_averages(view_df)
         render_dimension_tabs(
-            view_df, [d for d in ALL_DIMS if d not in {"Map","Competition"}], sort_col="PAC", hide_index=True
+            view_df, [d for d in ALL_DIMS if d not in {"Map", "Competition"}], sort_col="PAC", hide_index=True
         )
         render_afp_leaderboard(view_df, red_line=True)
         # Lines reflect this same view_df -- i.e. this map (and any local Lineup/Player
@@ -439,13 +504,17 @@ elif view == "map":
         render_raw_table(view_df, sort_col="PAC", hide_index=True)
 
 # ---------------------------------------------------------------------------
-# VIEW: lineup filter only
+# VIEW: Lineup
 # ---------------------------------------------------------------------------
 elif view == "lineup":
+    lineup_list = sorted(stats["Lineup"].unique().tolist())
+    selected_lineup = st.selectbox("Select lineup", lineup_list, key="select_lineup")
     st.badge(selected_lineup, color="orange")
 
+    lineup_stats = stats[stats["Lineup"] == selected_lineup]
+
     with st.container(border=True):
-        view_df = render_local_filters(lineup_stats, ["Competition", "Map", "Player"], key_prefix="lineup")
+        view_df, _ = render_local_filters(lineup_stats, ["Competition", "Map", "Player"], key_prefix="lineup")
 
     if view_df.empty:
         st.warning("No data matches this combination of filters.")

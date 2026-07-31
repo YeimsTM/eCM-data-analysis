@@ -12,10 +12,9 @@ Run with:  streamlit run app.py
 
 from __future__ import annotations
 
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 from deltalake import DeltaTable
 
@@ -53,10 +52,15 @@ if "view" not in st.session_state:
     st.session_state.view = "global"
 
 nav_cols = st.columns(len(NAV_ITEMS))
+clicked = None
 for col, (key, label) in zip(nav_cols, NAV_ITEMS):
     is_active = st.session_state.view == key
     if col.button(label, width="stretch", type="primary" if is_active else "secondary"):
-        st.session_state.view = key
+        clicked = key
+
+if clicked is not None and clicked != st.session_state.view:
+    st.session_state.view = clicked
+    st.rerun()
 
 view = st.session_state.view
 
@@ -146,7 +150,7 @@ def render_dimension_tabs(
             )
 
 
-def render_best_performance(df: pd.DataFrame, title: str = "Best performance") -> None:
+def render_best_performance(df: pd.DataFrame, title: str = "Best performances") -> None:
     st.subheader(title)
     t1, t2, t3 = st.tabs(["Top 3 CON", "Top 3 PAC", "Top 3 AFP"])
     with t1:
@@ -158,8 +162,7 @@ def render_best_performance(df: pd.DataFrame, title: str = "Best performance") -
 
 
 def render_total_averages(df: pd.DataFrame) -> None:
-    st.subheader("Averages (CON / PAC / AFP)")
-    st.markdown("**Total (current filter)**")
+    st.subheader("Metrics")
     tot1, tot2, tot3 = st.columns(3)
     tot1.metric("Average consistency", f"{df['CON'].mean():.1f}")
     tot2.metric("Average pace", f"{df['PAC'].mean():.1f}")
@@ -170,8 +173,8 @@ def render_total_averages_with_delta(df: pd.DataFrame, comparison_df: pd.DataFra
     """Same three metric cards, but each shows a delta = % difference between
     this player's average and the average of all other players under the
     same local (Competition/Map/Lineup) refine filters."""
-    st.subheader("Averages (CON / PAC / AFP)")
-    st.markdown("**Total (current filter)** — delta vs. all other players under the same refine filters")
+    st.subheader("Metrics")
+    st.caption("Percentage is calculated vs average of all other players under the same refine filters")
     cols = st.columns(3)
     specs = [("CON", "Average consistency"), ("PAC", "Average pace"), ("AFP", "Average finish percentile")]
     for col, (metric, label) in zip(cols, specs):
@@ -198,12 +201,16 @@ def render_afp_leaderboard(df: pd.DataFrame, red_line: bool = False) -> None:
     st.plotly_chart(fig, width="stretch")
 
 
-def render_con_pac_scatter(points_df: pd.DataFrame, lines_basis_df: pd.DataFrame) -> None:
+def render_con_pac_scatter(
+    points_df: pd.DataFrame, lines_basis_df: pd.DataFrame, title: str = "CON vs PAC, with each lineup's average marked"
+) -> None:
     st.subheader("Consistency (CON) vs Pace (PAC)")
 
     unique_lineups = sorted(lines_basis_df["Lineup"].unique())
     palette = px.colors.qualitative.Plotly
     lineup_colors = {lu: palette[i % len(palette)] for i, lu in enumerate(unique_lineups)}
+
+    hover_cols = [c for c in ["Player", "Map"] if c in points_df.columns]
 
     fig2 = px.scatter(
         points_df,
@@ -211,8 +218,8 @@ def render_con_pac_scatter(points_df: pd.DataFrame, lines_basis_df: pd.DataFrame
         y="CON",
         color="Lineup",
         color_discrete_map=lineup_colors,
-        hover_data=["Player", "Map"],
-        title="CON vs PAC, with each lineup's average marked",
+        hover_data=hover_cols,
+        title=title,
     )
 
     lineup_averages = lines_basis_df.groupby("Lineup")[["CON", "PAC"]].mean()
@@ -255,39 +262,77 @@ def render_raw_table(df: pd.DataFrame, sort_col: str | None = "PAC", hide_index:
 
 
 def render_competition_timeline(competitions_df: pd.DataFrame) -> None:
-    """Matplotlib pyplot timeline: Start date on the x-axis, competition
-    names as alternating above/below labels connected by a leader line."""
+    """Plotly timeline: Start date on the x-axis, one marker per competition
+    with alternating above/below text labels connected by thin leader lines,
+    plus native hover showing the name and exact date."""
     st.subheader("Competition timeline")
 
     timeline_df = competitions_df.sort_values("Start date").reset_index(drop=True)
     dates = timeline_df["Start date"]
     names = timeline_df["Competition"]
+    levels = [1 if i % 2 == 0 else -1 for i in range(len(dates))]
 
-    fig, ax = plt.subplots(figsize=(10, 3))
-    ax.hlines(0, dates.min(), dates.max(), color="lightgray", linewidth=1, zorder=1)
-    ax.scatter(dates, [0] * len(dates), color="tab:blue", zorder=3, s=40)
+    fig = go.Figure()
 
-    for i, (date, name) in enumerate(zip(dates, names)):
-        level = 1 if i % 2 == 0 else -1
-        ax.annotate(
-            name,
-            xy=(date, 0),
-            xytext=(date, 0.4 * level),
-            textcoords="data",
-            ha="center",
-            va="bottom" if level > 0 else "top",
-            fontsize=8,
-            arrowprops=dict(arrowstyle="-", color="gray", lw=0.8),
+    # Baseline
+    fig.add_trace(
+        go.Scatter(
+            x=[dates.min(), dates.max()],
+            y=[0, 0],
+            mode="lines",
+            line=dict(color="lightgray", width=1),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+
+    # Leader lines from the baseline up/down to each label
+    for date, level in zip(dates, levels):
+        fig.add_trace(
+            go.Scatter(
+                x=[date, date],
+                y=[0, level],
+                mode="lines",
+                line=dict(color="gray", width=1, dash="dot"),
+                hoverinfo="skip",
+                showlegend=False,
+            )
         )
 
-    ax.set_ylim(-1, 1)
-    ax.get_yaxis().set_visible(False)
-    for spine in ("left", "top", "right"):
-        ax.spines[spine].set_visible(False)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
-    fig.autofmt_xdate()
+    # Markers on the baseline, with hover showing name + date
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=[0] * len(dates),
+            mode="markers",
+            marker=dict(size=10, color="royalblue"),
+            text=names,
+            hovertemplate="%{text}<br>%{x|%b %d, %Y}<extra></extra>",
+            showlegend=False,
+        )
+    )
 
-    st.pyplot(fig)
+    # Static text labels, alternating above/below
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=levels,
+            mode="text",
+            text=names,
+            textposition=["bottom center" if lvl > 0 else "top center" for lvl in levels],
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+
+    fig.update_yaxes(visible=False, range=[-2, 2])
+    fig.update_xaxes(title="Start date")
+    fig.update_layout(
+        height=320,
+        margin=dict(l=20, r=20, t=20, b=20),
+    )
+
+    st.plotly_chart(fig, width="stretch")
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +352,7 @@ if view == "global":
 
     render_best_performance(stats)
 
-    st.subheader("CON / PAC / AFP over time")
+    st.subheader("Consistency, Pace & Average Finish Percentile over time")
     comp_dates = competitions[["Competition", "Start date"]]
     trend = (
         stats.groupby("Competition", as_index=False)[["CON", "PAC", "AFP"]]
@@ -328,7 +373,6 @@ if view == "global":
         color="Metric",
         markers=True,
         hover_data=["Competition"],
-        title="Average CON / PAC / AFP by competition, over time",
     )
     st.plotly_chart(fig_trend, width="stretch")
 
@@ -363,7 +407,16 @@ elif view == "competition":
             view_df, [d for d in ALL_DIMS if d != "Competition"], sort_col="PAC", hide_index=True
         )
         render_afp_leaderboard(view_df, red_line=True)
-        render_con_pac_scatter(view_df, view_df)
+
+        player_avg_df = (
+            view_df.groupby("Player", as_index=False)
+            .agg({"CON": "mean", "PAC": "mean", "Lineup": "first"})
+        )
+        render_con_pac_scatter(
+            player_avg_df,
+            view_df,
+            title="CON vs PAC per player (averaged across maps), with each lineup's average marked",
+        )
         render_raw_table(view_df, sort_col="PAC", hide_index=True)
 
 # ---------------------------------------------------------------------------
@@ -426,7 +479,6 @@ elif view == "player":
             color="Metric",
             markers=True,
             hover_data=["Competition"],
-            title=f"{selected_player}'s CON & PAC over time",
         )
         st.plotly_chart(fig_evo, width="stretch")
 

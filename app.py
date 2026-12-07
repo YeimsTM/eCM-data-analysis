@@ -74,12 +74,13 @@ def render_local_filters(
     base_df: pd.DataFrame,
     dims: list[str],
     key_prefix: str,
+    title: str = "Refine this view",
 ) -> tuple[pd.DataFrame, list[dict]]:
     """In-page filter row for the given dimensions, with an Include/Exclude
     toggle per dimension. Returns the filtered dataframe plus the list of
     filters actually applied, so callers can replay the same conditions
     against a different base dataframe (e.g. for a comparison group)."""
-    st.markdown("**Refine this view**")
+    st.markdown(f"**{title}**")
 
     view_df = base_df.copy()
     applied_filters: list[dict] = []
@@ -169,22 +170,29 @@ def render_total_averages(df: pd.DataFrame) -> None:
     tot3.metric("Average finish percentile", f"{df['AFP'].mean():.1f}")
 
 
-def render_total_averages_with_delta(df: pd.DataFrame, comparison_df: pd.DataFrame) -> None:
+def render_total_averages_with_delta(
+    df: pd.DataFrame,
+    comparison_df: pd.DataFrame,
+    caption: str = "Percentage is calculated vs average of all other players under the same refine filters",
+) -> None:
     """Same three metric cards, but each shows a delta = % difference between
-    this player's average and the average of all other players under the
-    same local (Competition/Map/Lineup) refine filters."""
+    this player's average and the average of the comparison group. The
+    comparison group's raw average is shown on hover."""
     st.subheader("Metrics")
-    st.caption("Percentage is calculated vs average of all other players under the same refine filters")
+    st.caption(caption)
     cols = st.columns(3)
     specs = [("CON", "Average consistency"), ("PAC", "Average pace"), ("AFP", "Average finish percentile")]
     for col, (metric, label) in zip(cols, specs):
         current_avg = df[metric].mean()
         other_avg = comparison_df[metric].mean() if not comparison_df.empty else None
         delta_str = None
-        if other_avg is not None and pd.notna(other_avg) and other_avg != 0:
-            pct = (current_avg - other_avg) / other_avg * 100
-            delta_str = f"{pct:+.1f}%"
-        col.metric(label, f"{current_avg:.1f}", delta=delta_str)
+        help_str = None
+        if other_avg is not None and pd.notna(other_avg):
+            help_str = f"Comparison group average: {other_avg:.1f}"
+            if other_avg != 0:
+                pct = (current_avg - other_avg) / other_avg * 100
+                delta_str = f"{pct:+.1f}%"
+        col.metric(label, f"{current_avg:.1f}", delta=delta_str, help=help_str)
 
 
 def render_afp_leaderboard(df: pd.DataFrame, red_line: bool = False) -> None:
@@ -448,11 +456,46 @@ elif view == "player":
 
         render_best_performance(view_df, title="Best individual performances")
 
-        # Comparison group: all OTHER players, under the same local Competition/
-        # Map/Lineup refine filters (replayed against the full stats table).
-        comparison_df = apply_filters(stats, local_filters)
-        comparison_df = comparison_df[comparison_df["Player"] != selected_player]
-        render_total_averages_with_delta(view_df, comparison_df)
+        # Comparison group for the Metrics cards. Either:
+        #  - all OTHER players under the same local refine filters (default), or
+        #  - a fully custom filter set applied to the whole stats table.
+        cmp_mode = st.radio(
+            "Compare against",
+            ["Other players (same refine filters)", "Custom filter set"],
+            horizontal=True,
+            key="player_cmp_mode",
+        )
+
+        if cmp_mode == "Other players (same refine filters)":
+            comparison_df = apply_filters(stats, local_filters)
+            comparison_df = comparison_df[comparison_df["Player"] != selected_player]
+            cmp_caption = (
+                "Percentage is calculated vs average of all other players under the same refine filters"
+            )
+        else:
+            with st.container(border=True):
+                comparison_df, _ = render_local_filters(
+                    stats,
+                    ["Competition", "Map", "Lineup", "Player"],
+                    key_prefix="player_cmp",
+                    title="Comparison group filters",
+                )
+                exclude_self = st.checkbox(
+                    f"Exclude {selected_player} from the comparison group",
+                    value=True,
+                    key="player_cmp_exclude_self",
+                )
+            if exclude_self:
+                comparison_df = comparison_df[comparison_df["Player"] != selected_player]
+            cmp_caption = (
+                f"Percentage is calculated vs average of the custom comparison group "
+                f"({len(comparison_df)} rows, {comparison_df['Player'].nunique()} players)"
+            )
+
+        if comparison_df.empty:
+            st.warning("The comparison group is empty, so no deltas are shown.")
+
+        render_total_averages_with_delta(view_df, comparison_df, caption=cmp_caption)
 
         render_dimension_tabs(
             view_df, [d for d in ALL_DIMS if d != "Player"], sort_col="PAC", hide_index=True
